@@ -1,15 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 由 huojiujian 开源免费使用，二改请备注来源；地址 https://github.com/huojiujian2 -->
 <resources>
-    <string name="app_name">QQ小程序抓包</string>
+    <string name="app_name">QQ餐厅抓包</string>
     <string name="btn_start">启动抓包</string>
     <string name="btn_stop">停止抓包</string>
     <string name="code_hint">点击\"启动抓包\"开始</string>
-    <string name="code_card_title">已捕获的 code</string>
+    <string name="code_card_title">已捕获的 token</string>
     <string name="version_card_title">已捕获的版本号</string>
     <string name="version_hint">尚未捕获</string>
-    <string name="btn_copy">复制</string>
+    <string name="btn_copy">复制全部</string>
+    <string name="btn_copy_one">复制</string>
     <string name="btn_copy_version">复制版本号</string>
+    <string name="credentials_card_title">已捕获的凭证（token / account_value / hash_key）</string>
+    <string name="field_token">token</string>
+    <string name="field_account_value">account_value</string>
+    <string name="field_hash_key">hash_key</string>
+    <string name="field_hint">等待捕获…</string>
+    <string name="btn_copy_token">复制 token</string>
+    <string name="btn_copy_account_value">复制 account_value</string>
+    <string name="btn_copy_hash_key">复制 hash_key</string>
     <string name="btn_download_cert">下载证书</string>
     <string name="btn_check_cert">检测证书信任状态</string>
     <string name="btn_copy_log">复制日志</string>
@@ -23,7 +32,7 @@
     <string name="cert_failed">保存证书失败</string>
     <string name="vpn_prepare">需要授权 VPN 连接权限</string>
     <string name="notification_channel_name">抓包服务</string>
-    <string name="notification_title">QQ小程序抓包</string>
+    <string name="notification_title">QQ餐厅抓包</string>
     <string name="notification_text">正在本地代理 QQ 流量</string>
     <string name="install_cert_guide_title">请安装 CA 证书</string>
     <string name="install_cert_guide_text">由于 Android 11+ 限制，应用无法自动安装证书。请按以下步骤手动安装：\n\n1. 点击下方\"打开系统设置\"\n2. 选择\"加密与凭据\" → \"安装证书\" → \"CA 证书\"\n3. 在 Download 文件夹中找到 QQMiniCodeCapture-CA.pem 并选择\n4. 完成安装后返回本应用</string>

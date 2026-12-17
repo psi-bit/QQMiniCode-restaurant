@@ -40,11 +40,14 @@ object AppLogger {
     }
 
     /** 追加一条日志 */
-    fun i(tag: String, msg: String) = add("I", tag, msg)
-    fun w(tag: String, msg: String) = add("W", tag, msg)
-    fun e(tag: String, msg: String) = add("E", tag, msg)
+    fun i(tag: String, msg: String) = add("I", tag, msg, true)
+    fun w(tag: String, msg: String) = add("W", tag, msg, true)
+    fun e(tag: String, msg: String) = add("E", tag, msg, true)
 
-    private fun add(level: String, tag: String, msg: String) {
+    /** 主进程收到 :vpn 进程广播的日志：只入本地缓冲，不再转发，防回环。 */
+    fun receiveRemote(level: String, tag: String, msg: String) = add(level, tag, msg, false)
+
+    private fun add(level: String, tag: String, msg: String, forward: Boolean) {
         val entry = LogEntry(level = level, tag = tag, message = msg)
         // ★ formatLog 必须在锁内调用：SimpleDateFormat 不是线程安全的，
         // 而 add() 会被多个 worker 线程并发调用（代理、tun2proxy、VPN、UI）。
@@ -55,6 +58,17 @@ object AppLogger {
             formatLog(entry)
         }
         onLogUpdated?.invoke(line)
+        // 调试通道：同步写入 logcat，便于 adb logcat -s QQMC 实时观察
+        runCatching {
+            when (level) {
+                "E" -> android.util.Log.e("QQMC-$tag", msg)
+                "W" -> android.util.Log.w("QQMC-$tag", msg)
+                else -> android.util.Log.i("QQMC-$tag", msg)
+            }
+        }
+        if (forward && CodeBus.forwardLogs) {
+            runCatching { CodeBus.broadcastLog(level, tag, msg) }
+        }
     }
 
     /** 获取完整日志文本 */

@@ -26,3 +26,6 @@ local.properties
 # --- 日志 / 临时 ---
 *.log
 /tmp/
+
+# --- 本地助手数据 ---
+.workbuddy/

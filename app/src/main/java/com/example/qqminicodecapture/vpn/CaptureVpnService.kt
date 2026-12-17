@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *   TUN fd ──(JNI)──► tun2proxy（Rust 用户态 TCP/IP 栈）
  *     ↓ SOCKS5（虚拟 DNS，Fake-IP 模式）
  *   LocalProxyServer（Kotlin SOCKS5 服务器）
- *     ├─ gate-obt.nqf.qq.com → MitmTunnel（动态证书 + 双向 TLS 桥，提取 code）
+ *     ├─ 目标域名（见 util/CaptureConfig.kt，当前为 release.moe.qq.com）→ MitmTunnel（动态证书 + 双向 TLS 桥，提取 code）
  *     └─ 其它所有流量 → 原样透传（QQ 登录、聊天等不受任何影响）
  *
  * 关键修复：stopCapture 必须**幂等**，因为：
@@ -87,6 +87,7 @@ class CaptureVpnService : VpnService() {
         // FileLog 落盘日志用于崩溃取证（native 崩溃只记录在这里）。
         FileLog.init(applicationContext)
         CodeBus.attach(applicationContext)
+        CodeBus.forwardLogs = true   // :vpn 进程日志转发到主进程日志面板，方便排查
         FileLog.stopTrace("CaptureVpnService.onCreate pid=${android.os.Process.myPid()}")
         createNotificationChannel()
     }
@@ -196,7 +197,9 @@ class CaptureVpnService : VpnService() {
             .apply {
                 try {
                     addAllowedApplication("com.tencent.mobileqq")
-                    AppLogger.i(TAG, "VPN 仅接管 com.tencent.mobileqq")
+                    addAllowedApplication("com.tencent.qqfarm")
+                    addAllowedApplication("com.tencent.qqfarmminer")
+                    AppLogger.i(TAG, "VPN 接管 QQ / QQ农场 / 农场矿工")
                 } catch (t: Throwable) {
                     AppLogger.w(TAG, "未找到 QQ（com.tencent.mobileqq），回退为接管全部应用: ${t.message}")
                 }

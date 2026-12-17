@@ -20,6 +20,7 @@ android {
         buildConfig true
     }
 
+
     buildTypes {
         debug {
             minifyEnabled false
@@ -49,6 +50,15 @@ android {
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+// AGP 9 用 androidComponents API 统一 APK 输出文件名
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set("QQMiniCode-restaurant.apk")
+        }
     }
 }
 

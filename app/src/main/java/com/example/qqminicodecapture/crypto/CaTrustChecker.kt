@@ -72,7 +72,7 @@ object CaTrustChecker {
     fun check(
         caCert: X509Certificate,
         caKey: PrivateKey,
-        testHost: String = "gate-obt.nqf.qq.com"
+        testHost: String = com.example.qqminicodecapture.util.CaptureConfig.TARGET_HOST
     ): Result {
         return try {
             val store = KeyStore.getInstance("AndroidCAStore")

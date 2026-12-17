@@ -95,7 +95,7 @@ class MitmTunnel(
                 text.lineSequence().firstOrNull { it.isNotEmpty() }?.let { line ->
                     AppLogger.i(TAG, "请求行: ${line.take(200)}")
                 }
-                extractAndReportCode(text)
+                extractAndReportFields(text)
             }
 
             // ---- 4. 连接真实服务器并握手 ----
@@ -119,17 +119,11 @@ class MitmTunnel(
                 upstreamEndpoint.writeApp(firstRequest)
             }
 
-            // ---- 6. 双向透传（u2c 方向挂 v2.1 好友嗅探器，只读不改）----
-            val sniffer = WsFriendSniffer(host).apply {
-                logger = { msg -> AppLogger.i("FriendSniffer", msg) }
-                onFriends = { selfGid, json ->
-                    com.example.qqminicodecapture.util.CodeBus.broadcastFriends(selfGid, json)
-                }
-            }
-            val t1 = Thread({ pump(clientEndpoint, upstreamEndpoint, null) }, "mitm-c2u").apply {
+            // ---- 6. 双向透传（本版不解析好友 GID）----
+            val t1 = Thread({ pump(clientEndpoint, upstreamEndpoint) }, "mitm-c2u").apply {
                 isDaemon = true
             }
-            val t2 = Thread({ pump(upstreamEndpoint, clientEndpoint, sniffer) }, "mitm-u2c").apply {
+            val t2 = Thread({ pump(upstreamEndpoint, clientEndpoint) }, "mitm-u2c").apply {
                 isDaemon = true
             }
             t1.start()
@@ -164,30 +158,39 @@ class MitmTunnel(
         return if (raw.size() > 0) raw.toByteArray() else null
     }
 
-    private fun extractAndReportCode(text: String) {
-        // 同一个请求里同时有 ver= 和 code=，一起提取出来
-        val versionMatch = Regex("ver=([A-Za-z0-9._-]+)").find(text)
-        if (versionMatch != null) {
-            val ver = versionMatch.groupValues[1]
-            if (ver.isNotEmpty()) {
-                AppLogger.i(TAG, ">>> 捕获到版本号: $ver")
-                CodeBus.broadcastVersion(ver)
-            }
+    private fun extractAndReportFields(text: String) {
+        val requestLine = text.lineSequence().firstOrNull { it.isNotEmpty() }?.take(800)
+        if (requestLine != null) AppLogger.i(TAG, "首个请求行: $requestLine")
+
+        val token = findParam(text, "token") ?: ""
+        val accountValue = findParam(text, "account_value") ?: ""
+        val hashKey = findParam(text, "hash_key") ?: ""
+
+        if (token.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 token: $token")
+        if (accountValue.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 account_value: $accountValue")
+        if (hashKey.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 hash_key: $hashKey")
+
+        if (token.isEmpty() && accountValue.isEmpty() && hashKey.isEmpty()) {
+            AppLogger.w(TAG, "首个请求里没找到 token/account_value/hash_key；看上面的“首个请求行”确认参数名")
+            return
         }
-        val m = Regex("code=([A-Za-z0-9_-]+)").find(text) ?: return
-        val code = m.groupValues[1]
-        if (code.length >= 8) {   // 防误报：code 一般是 32 位十六进制
-            AppLogger.i(TAG, ">>> 成功捕获 code: $code")
-            CodeBus.broadcastCode(code)
-        }
+        CodeBus.broadcastFields(token, accountValue, hashKey)
     }
 
-    /** 单向泵：解密一端 → 加密发往另一端；sniffer 非空时把明文喂给嗅探器（u2c） */
-    private fun pump(from: TlsEndpoint, to: TlsEndpoint, sniffer: WsFriendSniffer?) {
+    /** 先按 URL query 参数取，取不到再宽松匹配请求头/请求体。 */
+    private fun findParam(text: String, key: String): String? {
+        Regex("[?&]$key=([^& ]+)").find(text)?.let { return it.groupValues[1] }
+        Regex("(?:^|[^A-Za-z0-9_])$key=([A-Za-z0-9._~%+/=-]+)").find(text)?.let {
+            return it.groupValues[1]
+        }
+        return null
+    }
+
+    /** 单向泵：解密一端 → 加密发往另一端 */
+    private fun pump(from: TlsEndpoint, to: TlsEndpoint) {
         try {
             while (true) {
                 val chunk = from.readApp() ?: break
-                if (sniffer != null) sniffer.feed(chunk)
                 to.writeApp(chunk)
             }
         } catch (_: Throwable) {

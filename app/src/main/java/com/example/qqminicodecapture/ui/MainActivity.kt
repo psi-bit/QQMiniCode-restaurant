@@ -37,8 +37,6 @@ import com.example.qqminicodecapture.util.CertInstallerGuide
 import com.example.qqminicodecapture.util.CodeBus
 import com.example.qqminicodecapture.util.FileLog
 import com.example.qqminicodecapture.vpn.CaptureVpnService
-import org.json.JSONArray
-import org.json.JSONObject
 
 /**
  * 主界面
@@ -69,22 +67,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var btnStartCapture: Button
-    private lateinit var etCode: EditText
+    private lateinit var etToken: EditText
+    private lateinit var etAccountValue: EditText
+    private lateinit var etHashKey: EditText
+    private lateinit var btnCopyToken: Button
+    private lateinit var btnCopyAccountValue: Button
+    private lateinit var btnCopyHashKey: Button
     private lateinit var btnCopy: Button
     private lateinit var btnDownloadCert: Button
     private lateinit var btnCheckCert: Button
-    private lateinit var btnCopyVersion: Button
     private lateinit var statusDot: View
     private lateinit var tvStatusLabel: TextView
-    private lateinit var tvVersion: TextView
-
-    // ---- v2.1 抓包即解析：好友 GID ----
-    private lateinit var tvGidStatus: TextView
-    private lateinit var tvGidResult: TextView
-    private lateinit var btnCopyGids: Button  // 唯一复制按钮：内容为 JSON 数组（可直接导入服务器）
-    private var lastActionableGids: List<Long> = emptyList()
-    private var gidRawJson: String = ""
-    private var mergedFriends: Map<Long, JSONObject> = emptyMap()
 
     // 仅调试版存在的控件
     private var tvLog: TextView? = null
@@ -164,23 +157,18 @@ class MainActivity : AppCompatActivity() {
         // 注意：本地 Native 网关中转由 CaptureVpnService(:vpn 进程) 负责启动/停止，
         // 引擎 WebView 与桥通信走 127.0.0.1 回环，跨进程可达。
 
-        btnStartCapture = findViewById(R.id.btnStartCapture)
-        etCode          = findViewById(R.id.etCode)
-        btnCopy         = findViewById(R.id.btnCopy)
-        btnDownloadCert = findViewById(R.id.btnDownloadCert)
-        btnCheckCert    = findViewById(R.id.btnCheckCert)
-        btnCopyVersion  = findViewById(R.id.btnCopyVersion)
-        statusDot       = findViewById(R.id.statusDot)
-        tvStatusLabel   = findViewById(R.id.tvStatusLabel)
-        tvVersion       = findViewById(R.id.tvVersion)
-
-        // v2.1 好友 GID 控件
-        tvGidStatus     = findViewById(R.id.tvGidStatus)
-        tvGidResult     = findViewById(R.id.tvGidResult)
-        btnCopyGids      = findViewById(R.id.btnCopyGidsJson)
-        tvGidStatus.text = getString(R.string.gid_status_idle)
-        tvGidResult.text = ""
-        btnCopyGids.isEnabled = false
+        btnStartCapture    = findViewById(R.id.btnStartCapture)
+        etToken            = findViewById(R.id.etToken)
+        etAccountValue     = findViewById(R.id.etAccountValue)
+        etHashKey          = findViewById(R.id.etHashKey)
+        btnCopyToken       = findViewById(R.id.btnCopyToken)
+        btnCopyAccountValue = findViewById(R.id.btnCopyAccountValue)
+        btnCopyHashKey     = findViewById(R.id.btnCopyHashKey)
+        btnCopy            = findViewById(R.id.btnCopy)
+        btnDownloadCert    = findViewById(R.id.btnDownloadCert)
+        btnCheckCert       = findViewById(R.id.btnCheckCert)
+        statusDot          = findViewById(R.id.statusDot)
+        tvStatusLabel      = findViewById(R.id.tvStatusLabel)
 
         if (BuildConfig.DEBUG) {
             tvLog       = findViewById(R.id.tvLog)
@@ -216,24 +204,23 @@ class MainActivity : AppCompatActivity() {
 
         btnStartCapture.setOnClickListener { onStartStopClick() }
         findViewById<View>(R.id.btnGithub).setOnClickListener { openGithub() }
-        btnCopy.setOnClickListener { copyCode() }
+        btnCopy.setOnClickListener { copyAllFields() }
+        btnCopyToken.setOnClickListener { copyOneField("token", etToken.text.toString()) }
+        btnCopyAccountValue.setOnClickListener { copyOneField("account_value", etAccountValue.text.toString()) }
+        btnCopyHashKey.setOnClickListener { copyOneField("hash_key", etHashKey.text.toString()) }
         btnDownloadCert.setOnClickListener { downloadCert() }
         btnCheckCert.setOnClickListener { runCertCheck(silentOnTrusted = false) }
-        btnCopyVersion.setOnClickListener { copyVersion() }
         btnCopyLog?.setOnClickListener { copyLog() }
         btnClearLog?.setOnClickListener { clearLog() }
-
-        // v2.1 抓包即解析：复制 GID / 复制 JSON 数组
-        btnCopyGids.setOnClickListener { copyActionableGidsJson() }
 
         // ★ 跨进程事件通道：CaptureVpnService 跑在 ":vpn" 独立进程，
         // 抓到的 code/状态/错误/好友数据经广播回到主进程，由 receiver 驱动统一的事件方法。
         CodeBus.attach(applicationContext)
-        CodeBus.setOnCodeListener { code -> onCodeEvent(code) }
-        CodeBus.setOnVersionListener { ver -> onVersionEvent(ver) }
+        CodeBus.setOnFieldsListener { token, accountValue, hashKey ->
+            onFieldsEvent(token, accountValue, hashKey)
+        }
         CodeBus.setOnStatusListener { running -> onStatusEvent(running) }
         CodeBus.setOnErrorListener { msg -> onErrorEvent(msg) }
-        CodeBus.setOnFriendsListener { selfGid, json -> onFriendsParsed(selfGid, json) }
         registerEventReceiver()
     }
 
@@ -248,11 +235,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun registerEventReceiver() {
         val filter = IntentFilter().apply {
-            addAction(CodeBus.ACTION_CODE)
-            addAction(CodeBus.ACTION_VERSION)
+            addAction(CodeBus.ACTION_FIELDS)
             addAction(CodeBus.ACTION_STATUS)
             addAction(CodeBus.ACTION_ERROR)
-            addAction(CodeBus.ACTION_FRIENDS)
+            addAction(CodeBus.ACTION_LOG)
         }
         try {
             // targetSdk 33+ 注册非系统广播必须显式声明导出性；RECEIVER_NOT_EXPORTED
@@ -264,124 +250,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun onCodeEvent(code: String) {
-        AppLogger.i(TAG, "捕获到 code: $code")
-        try { etCode.setText(code) } catch (_: Throwable) {}
-        // v2.1：好友 GID 走"抓包自动解析"，无需再用 code 手动拉取
-    }
-
-    // ---------------- v2.1 抓包即解析：好友 GID ----------------
-
-    /** 卡片预览最多显示的行数（GID 卡在页面底部，展示少量代表即可，完整列表走复制） */
-    private val gidPreviewLimit = 8
-
-    /** 服务器→客户端方向解析到的一批好友（可能来自 SyncAll / GetAll / GetGameFriends） */
-    private fun onFriendsParsed(selfGid: Long, friendsJson: String) {
-        try {
-            AppLogger.i(TAG, "收到好友数据 ${friendsJson.length}B")
-            val arr = try { JSONArray(friendsJson) } catch (_: Throwable) { return }
-            val byGid = LinkedHashMap<Long, JSONObject>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val gid = o.optLong("gid")
-                if (gid <= 0) continue
-                // 后到的覆盖先到的（GetGameFriends 比 SyncAll 字段更全）
-                byGid[gid] = o
-            }
-            if (byGid.isEmpty()) return
-
-            // 与已积累结果合并（一次抓包会话可能多帧分批返回）
-            val merged = LinkedHashMap<Long, JSONObject>()
-            for ((gid, o) in mergedFriends) merged[gid] = o
-            for ((gid, o) in byGid) merged[gid] = o
-
-            // 排除自身（Login 响应动态提供）与内置 NPC（小果 10001），剩余为可操作真人。
-            // 注意：不同账号自身 gid 不同，只能依赖嗅探器从 Login 帧动态取出的 selfGid，不可硬编码。
-            val actionable = merged.values.filter { o ->
-                val g = o.optLong("gid")
-                g != selfGid && g != 10001L
-            }.sortedBy { it.optLong("gid") }
-
-            val gids = actionable.map { it.optLong("gid") }
-            lastActionableGids = gids
-            gidRawJson = JSONArray(merged.values.toList()).toString()
-            mergedFriends = merged
-
-            val sb = StringBuilder()
-            sb.append("已解析 ").append(merged.size)
-                .append(" 位好友，可操作 ").append(gids.size).append(" 位")
-            if (selfGid > 0) sb.append("（已排除自身 gid=").append(selfGid).append("）")
-            sb.append('\n')
-
-            // 列表只显示前 gidPreviewLimit 行，避免卡片挤爆
-            if (actionable.isNotEmpty()) {
-                val show = minOf(gidPreviewLimit, actionable.size)
-                for (i in 0 until show) {
-                    val f = actionable[i]
-                    val name = f.optString("name", "")
-                    val lv = f.optLong("level")
-                    sb.append(f.optLong("gid"))
-                    if (name.isNotBlank()) sb.append("  ").append(name)
-                    if (lv > 0) sb.append("  Lv").append(lv)
-                    sb.append('\n')
-                }
-                if (actionable.size > show) {
-                    sb.append(getString(R.string.gid_more_hint, show, actionable.size))
-                }
-            } else {
-                sb.append("（暂无真人好友，可到 QQ 农场加几个好友后再试）")
-            }
-            tvGidStatus.text = getString(R.string.gid_status_ready)
-            tvGidResult.text = sb.toString()
-            btnCopyGids.isEnabled = gids.isNotEmpty()
-        } catch (t: Throwable) {
-            AppLogger.w(TAG, "解析好友数据异常: ${t.message}")
+    private fun onFieldsEvent(token: String, accountValue: String, hashKey: String) {
+        // 空值表示这一轮请求里没有该参数，保留之前已捕获的值
+        if (token.isNotEmpty()) {
+            AppLogger.i(TAG, "捕获到 token: $token")
+            runCatching { etToken.setText(token) }
         }
-    }
-
-    /**
-     * 复制"直接导入服务器"的 GID 列表（JSON 数组格式）：[gid, gid, ...]
-     * 这就是 bot core 里 fetch-gid 输出的 actionableGids 同款格式，
-     * 服务器从 JSON 文件 / 命令行参数 / API 直接读取。
-     */
-    private fun copyActionableGidsJson() {
-        if (lastActionableGids.isEmpty()) {
-            Toast.makeText(this, R.string.gid_empty_copy, Toast.LENGTH_SHORT).show()
-            return
+        if (accountValue.isNotEmpty()) {
+            AppLogger.i(TAG, "捕获到 account_value: $accountValue")
+            runCatching { etAccountValue.setText(accountValue) }
         }
-        val arr = JSONArray()
-        for (g in lastActionableGids) arr.put(g)
-        val text = arr.toString()
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("qq_gids", text))
-        AppLogger.i(TAG, "复制 GID(${lastActionableGids.size} 个)，长度=${text.length}")
-        Toast.makeText(this, R.string.gid_copy_done, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun onVersionEvent(ver: String) {
-        AppLogger.i(TAG, "捕获到版本号: $ver")
-        try {
-            tvVersion.text = ver
-            tvVersion.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-        } catch (_: Throwable) {}
+        if (hashKey.isNotEmpty()) {
+            AppLogger.i(TAG, "捕获到 hash_key: $hashKey")
+            runCatching { etHashKey.setText(hashKey) }
+        }
     }
 
     private fun onStatusEvent(running: Boolean) {
-        // ★ 防御性：isCapturing setter 会调 btnStartCapture.text，
-        // 如果 Activity 已被 finish 且 view 已 detach 可能抛 IllegalStateException。
         try { isCapturing = running } catch (t: Throwable) {
             AppLogger.w(TAG, "更新 isCapturing 失败: ${t.message}")
-        }
-        if (running) {
-            // 新一轮抓包：清空上一轮结果，等待新的好友数据
-            mergedFriends = emptyMap()
-            lastActionableGids = emptyList()
-            gidRawJson = ""
-            try {
-                tvGidStatus.text = getString(R.string.gid_status_busy)
-                tvGidResult.text = ""
-                btnCopyGids.isEnabled = false
-            } catch (_: Throwable) {}
         }
     }
 
@@ -506,15 +393,33 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- UI 行为 ----------------
 
-    private fun copyCode() {
-        val text = etCode.text.toString()
-        if (text.isEmpty()) {
-            Toast.makeText(this, "暂未捕获到 code", Toast.LENGTH_SHORT).show()
+    private fun copyOneField(name: String, value: String) {
+        if (value.isEmpty()) {
+            Toast.makeText(this, "暂未捕获到 $name", Toast.LENGTH_SHORT).show()
             return
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("qq_code", text))
-        AppLogger.i(TAG, "复制 code 到剪贴板: $text")
+        cm.setPrimaryClip(ClipData.newPlainText(name, value))
+        AppLogger.i(TAG, "复制 $name 到剪贴板: $value")
+        Toast.makeText(this, "$name 已复制到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun copyAllFields() {
+        val token = etToken.text.toString()
+        val accountValue = etAccountValue.text.toString()
+        val hashKey = etHashKey.text.toString()
+        if (token.isEmpty() && accountValue.isEmpty() && hashKey.isEmpty()) {
+            Toast.makeText(this, "暂未捕获到任何凭证", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = buildString {
+            append("token=").append(token).append('\n')
+            append("account_value=").append(accountValue).append('\n')
+            append("hash_key=").append(hashKey)
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("qq_restaurant_fields", text))
+        AppLogger.i(TAG, "复制全部凭证到剪贴板")
         Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show()
     }
 
@@ -528,18 +433,6 @@ class MainActivity : AppCompatActivity() {
             AppLogger.w(TAG, "打开 GitHub 失败: ${t.message}")
             Toast.makeText(this, "无法打开浏览器: ${t.message}", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun copyVersion() {
-        val ver = tvVersion.text.toString()
-        if (ver.isEmpty() || ver == getString(R.string.version_hint)) {
-            Toast.makeText(this, "暂未捕获到版本号", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("qq_version", ver))
-        AppLogger.i(TAG, "复制版本号到剪贴板: $ver")
-        Toast.makeText(this, R.string.copied_version, Toast.LENGTH_SHORT).show()
     }
 
     private fun copyLog() {
@@ -604,11 +497,9 @@ class MainActivity : AppCompatActivity() {
         logFlushHandler.removeCallbacks(logFlushRunnable)
         AppLogger.setOnLogUpdated(null)
         runCatching { unregisterReceiver(eventReceiver) }
-        CodeBus.setOnCodeListener {}
-        CodeBus.setOnVersionListener {}
+        CodeBus.setOnFieldsListener { _, _, _ -> }
         CodeBus.setOnStatusListener {}
         CodeBus.setOnErrorListener {}
-        CodeBus.setOnFriendsListener { _, _ -> }
         super.onDestroy()
     }
 

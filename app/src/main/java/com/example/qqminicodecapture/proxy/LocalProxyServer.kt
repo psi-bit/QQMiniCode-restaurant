@@ -3,6 +3,8 @@
 package com.example.qqminicodecapture.proxy
 
 import com.example.qqminicodecapture.util.AppLogger
+import com.example.qqminicodecapture.util.CaptureConfig
+import com.example.qqminicodecapture.util.CodeBus
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -41,8 +43,8 @@ class LocalProxyServer(
     companion object {
         private const val TAG = "Proxy"
 
-        /** 仅对该域名做 MITM 解密，其它域名全部透传 */
-        const val TARGET_HOST = "gate-obt.nqf.qq.com"
+        /** 仅对该域名做 MITM 解密，其它域名全部透传。目标域名改为从 CaptureConfig 读取。 */
+        val TARGET_HOST: String get() = CaptureConfig.TARGET_HOST
     }
 
     private val running = AtomicBoolean(false)
@@ -192,16 +194,22 @@ class LocalProxyServer(
         // 读 5 字节 TLS record 头（或任意首包的前 5 字节）
         val head = readN(input, 5) ?: return closeQuietly(client)
 
-        if ((head[0].toInt() and 0xFF) == 0x16 && port == 443) {
+        val isTls = (head[0].toInt() and 0xFF) == 0x16
+        val isTargetPort = port in CaptureConfig.TARGET_PORTS
+        if (isTls && isTargetPort) {
             val recLen = ((head[3].toInt() and 0xFF) shl 8) or (head[4].toInt() and 0xFF)
             if (recLen in 1..65535) {
                 val body = readN(input, recLen)
                 if (body != null) {
                     val fullRecord = head + body
                     val sni = parseSni(fullRecord)
-                    if (sni == TARGET_HOST) {
-                        AppLogger.i(TAG, "命中目标域名，进入 MITM: $sni")
-                        MitmTunnel(client, fullRecord, sni, port, caCert, caKey, protect).run()
+                    val hitBySni = sni?.equals(TARGET_HOST, ignoreCase = true) == true
+                    // SNI 缺失时，用 SOCKS5 CONNECT 里携带的域名兜底（Fake-IP 模式下常见）
+                    val hitByConnectHost = sni == null && host.equals(TARGET_HOST, ignoreCase = true)
+                    if (hitBySni || hitByConnectHost) {
+                        AppLogger.i(TAG, "命中目标域名，进入 MITM: sni=$sni connectHost=$host")
+                        // 证书签发与上游连接都按配置的目标域名走，不能用 Fake-IP
+                        MitmTunnel(client, fullRecord, TARGET_HOST, port, caCert, caKey, protect).run()
                         return
                     }
                     // 有 SNI 但不是目标 → 按 SNI 透传（域名直连更准）
@@ -225,7 +233,7 @@ class LocalProxyServer(
         rawRelay(client, head, host, port)
     }
 
-    /** 原始字节透传（不感知内容） */
+    /** 原始字节透传；命中目标域名时额外做明文 code 嗅探，帮助排查非 TLS 协议。 */
     private fun rawRelay(client: Socket, initial: ByteArray, host: String, port: Int) {
         val upstream = Socket()
         try {
@@ -238,12 +246,34 @@ class LocalProxyServer(
                 upstream.getOutputStream().flush()
             }
 
+            val sniff = if (host.equals(CaptureConfig.TARGET_HOST, ignoreCase = true)) {
+                RawCodeSniffer("$host:$port").also { if (initial.isNotEmpty()) it.feed(initial) }
+            } else null
+
             val cIn = client.getInputStream()
             val cOut = client.getOutputStream()
             val uIn = upstream.getInputStream()
             val uOut = upstream.getOutputStream()
 
-            val t1 = Thread({ pumpRaw(cIn, uOut) }, "relay-c2u").apply { isDaemon = true }
+            val t1 = Thread({
+                val buf = ByteArray(16 * 1024)
+                try {
+                    while (true) {
+                        val n = cIn.read(buf)
+                        if (n <= 0) break
+                        if (sniff != null) {
+                            val chunk = ByteArray(n)
+                            System.arraycopy(buf, 0, chunk, 0, n)
+                            sniff.feed(chunk)
+                        }
+                        uOut.write(buf, 0, n)
+                        uOut.flush()
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { uOut.close() } catch (_: Throwable) {}
+                }
+            }, "relay-c2u").apply { isDaemon = true }
             val t2 = Thread({ pumpRaw(uIn, cOut) }, "relay-u2c").apply { isDaemon = true }
             t1.start()
             t2.start()
@@ -255,6 +285,40 @@ class LocalProxyServer(
         } catch (_: Throwable) {
             closeQuietly(client)
             closeQuietly(upstream)
+        }
+    }
+
+    /** 目标域名的原始 TCP 流：打印首包 hex，并尝试直接匹配明文 code 参数。 */
+    private class RawCodeSniffer(private val tag: String) {
+        private val buf = java.io.ByteArrayOutputStream()
+        private var logged = false
+        private var reported = false
+
+        fun feed(data: ByteArray) {
+            if (reported) return
+            try {
+                buf.write(data)
+                if (!logged) {
+                    logged = true
+                    val head = buf.toByteArray().copyOfRange(0, minOf(48, buf.size()))
+                    AppLogger.i("Proxy", "目标原始流 $tag 首包 hex: ${head.joinToString(" ") { String.format("%02x", it) }}")
+                }
+                if (buf.size() > 64 * 1024) { reported = true; return }
+                val text = String(buf.toByteArray(), Charsets.ISO_8859_1)
+                fun grab(key: String): String =
+                    Regex("[?&]$key=([^& \\r\\n]+)").find(text)?.groupValues?.get(1)
+                        ?: Regex("(?:^|[^A-Za-z0-9_])$key=([A-Za-z0-9._~%+/=-]+)").find(text)?.groupValues?.get(1)
+                        ?: ""
+                val token = grab("token")
+                val accountValue = grab("account_value")
+                val hashKey = grab("hash_key")
+                if (token.isNotEmpty() || accountValue.isNotEmpty() || hashKey.isNotEmpty()) {
+                    AppLogger.i("Proxy", ">>> 原始流捕获 token=$token account_value=$accountValue hash_key=$hashKey")
+                    CodeBus.broadcastFields(token, accountValue, hashKey)
+                    reported = true
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
