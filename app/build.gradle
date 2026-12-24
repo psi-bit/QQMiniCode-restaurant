@@ -13,7 +13,7 @@ android {
         minSdk 30      // Android 11
         targetSdk 37   // Android 17
         versionCode 300
-        versionName "3.0"
+        versionName "3.0.0"
     }
 
     buildFeatures {
