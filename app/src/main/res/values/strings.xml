@@ -23,6 +23,14 @@
     <string name="btn_check_cert">检测证书信任状态</string>
     <string name="btn_copy_log">复制日志</string>
     <string name="btn_clear_log">清空</string>
+    <string name="push_card_title">推送到服务器</string>
+    <string name="push_server_hint">服务器地址，如 http://82.156.230.73:3010/</string>
+    <string name="push_token_hint">会话令牌（16 位字母）</string>
+    <string name="btn_push">推送账号</string>
+    <string name="auto_push_label">自动推送</string>
+    <string name="auto_push_hint">抓取到三值和版本号后立即推送</string>
+    <string name="push_success">已推送到服务器</string>
+    <string name="push_no_credential">暂未捕获凭证，请先抓包</string>
     <string name="cert_checking">检测中...</string>
     <string name="status_idle">未启动</string>
     <string name="status_running">抓包中...</string>

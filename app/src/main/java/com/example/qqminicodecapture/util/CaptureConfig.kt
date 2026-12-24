@@ -19,7 +19,7 @@ object CaptureConfig {
     /** 按优先级尝试提取的参数名；第一个长度达标的作为 code 上报。 */
     val EXTRACT_KEYS = listOf("code", "js_code", "jscode", "ticket", "token")
 
-    /** 版本号参数名，单独上报，不当作 code。 */
+    /** 版本号首选参数名，由 ClientVersion 按优先级提取，单独上报，不当作 code。 */
     const val VERSION_KEY = "ver"
 
     /** code 最小长度，低于此值视为误报。 */

@@ -26,6 +26,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import com.example.qqminicodecapture.BuildConfig
 import com.example.qqminicodecapture.R
@@ -36,6 +37,7 @@ import com.example.qqminicodecapture.util.CertExporter
 import com.example.qqminicodecapture.util.CertInstallerGuide
 import com.example.qqminicodecapture.util.CodeBus
 import com.example.qqminicodecapture.util.FileLog
+import com.example.qqminicodecapture.util.ServerPusher
 import com.example.qqminicodecapture.vpn.CaptureVpnService
 
 /**
@@ -64,12 +66,24 @@ class MainActivity : AppCompatActivity() {
 
         /** 日志面板刷新周期：把高频日志攒起来批量刷新，而不是每条都 post 主线程 */
         private const val LOG_FLUSH_INTERVAL_MS = 300L
+
+        /** 推送到服务器的配置持久化键 */
+        private const val PREFS_NAME = "server_push"
+        private const val KEY_SERVER = "server"
+        private const val KEY_APP_TOKEN = "app_token"
+        private const val KEY_AUTO_PUSH = "auto_push"
     }
 
     private lateinit var btnStartCapture: Button
     private lateinit var etToken: EditText
     private lateinit var etAccountValue: EditText
     private lateinit var etHashKey: EditText
+    private lateinit var tvVersion: TextView
+    private lateinit var btnCopyVersion: Button
+    private lateinit var etServer: EditText
+    private lateinit var etAppToken: EditText
+    private lateinit var btnPush: Button
+    private lateinit var swAutoPush: SwitchCompat
     private lateinit var btnCopyToken: Button
     private lateinit var btnCopyAccountValue: Button
     private lateinit var btnCopyHashKey: Button
@@ -121,6 +135,11 @@ class MainActivity : AppCompatActivity() {
             updateStatusDot()
         }
 
+    /** 自动推送去重：记录已自动推过的 account_value，变化后才允许再次自动推 */
+    private var lastAutoPushedAccountValue: String = ""
+    /** 自动推送进行中标志，防止三值/版本分两次到达时重复触发 */
+    private var autoPushInFlight = false
+
     private val vpnPermLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
@@ -161,6 +180,12 @@ class MainActivity : AppCompatActivity() {
         etToken            = findViewById(R.id.etToken)
         etAccountValue     = findViewById(R.id.etAccountValue)
         etHashKey          = findViewById(R.id.etHashKey)
+        tvVersion          = findViewById(R.id.tvVersion)
+        btnCopyVersion     = findViewById(R.id.btnCopyVersion)
+        etServer           = findViewById(R.id.etServer)
+        etAppToken         = findViewById(R.id.etAppToken)
+        btnPush            = findViewById(R.id.btnPush)
+        swAutoPush         = findViewById(R.id.swAutoPush)
         btnCopyToken       = findViewById(R.id.btnCopyToken)
         btnCopyAccountValue = findViewById(R.id.btnCopyAccountValue)
         btnCopyHashKey     = findViewById(R.id.btnCopyHashKey)
@@ -208,6 +233,19 @@ class MainActivity : AppCompatActivity() {
         btnCopyToken.setOnClickListener { copyOneField("token", etToken.text.toString()) }
         btnCopyAccountValue.setOnClickListener { copyOneField("account_value", etAccountValue.text.toString()) }
         btnCopyHashKey.setOnClickListener { copyOneField("hash_key", etHashKey.text.toString()) }
+        btnCopyVersion.setOnClickListener { copyOneField("version", tvVersion.text.toString()) }
+        btnPush.setOnClickListener { onPushClick() }
+        swAutoPush.setOnCheckedChangeListener { _, checked ->
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUTO_PUSH, checked).apply()
+            AppLogger.i(TAG, "自动推送开关 = $checked")
+        }
+
+        // 恢复上次填写的服务器地址与令牌
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        etServer.setText(prefs.getString(KEY_SERVER, ""))
+        etAppToken.setText(prefs.getString(KEY_APP_TOKEN, ""))
+        swAutoPush.isChecked = prefs.getBoolean(KEY_AUTO_PUSH, false)
         btnDownloadCert.setOnClickListener { downloadCert() }
         btnCheckCert.setOnClickListener { runCertCheck(silentOnTrusted = false) }
         btnCopyLog?.setOnClickListener { copyLog() }
@@ -219,6 +257,7 @@ class MainActivity : AppCompatActivity() {
         CodeBus.setOnFieldsListener { token, accountValue, hashKey ->
             onFieldsEvent(token, accountValue, hashKey)
         }
+        CodeBus.setOnVersionListener { version -> onVersionEvent(version) }
         CodeBus.setOnStatusListener { running -> onStatusEvent(running) }
         CodeBus.setOnErrorListener { msg -> onErrorEvent(msg) }
         registerEventReceiver()
@@ -236,6 +275,7 @@ class MainActivity : AppCompatActivity() {
     private fun registerEventReceiver() {
         val filter = IntentFilter().apply {
             addAction(CodeBus.ACTION_FIELDS)
+            addAction(CodeBus.ACTION_VERSION)
             addAction(CodeBus.ACTION_STATUS)
             addAction(CodeBus.ACTION_ERROR)
             addAction(CodeBus.ACTION_LOG)
@@ -264,6 +304,34 @@ class MainActivity : AppCompatActivity() {
             AppLogger.i(TAG, "捕获到 hash_key: $hashKey")
             runCatching { etHashKey.setText(hashKey) }
         }
+        maybeAutoPush()
+    }
+
+    private fun onVersionEvent(version: String) {
+        // 空值表示本轮请求里没有版本号参数，保留之前已捕获的值
+        if (version.isNotEmpty()) {
+            AppLogger.i(TAG, "捕获到 version: $version")
+            runCatching { tvVersion.text = version }
+        }
+        maybeAutoPush()
+    }
+
+    /** 自动推送：三值 + 版本号齐、开关开启、且该 account_value 尚未自动推过时触发 */
+    private fun maybeAutoPush() {
+        if (!swAutoPush.isChecked) return
+        if (autoPushInFlight) return
+        val token = etToken.text.toString().trim()
+        val accountValue = etAccountValue.text.toString().trim()
+        val hashKey = etHashKey.text.toString().trim()
+        val version = tvVersion.text.toString().trim()
+        if (token.isEmpty() || accountValue.isEmpty() || hashKey.isEmpty() || version.isEmpty()) return
+        // 去重：同一个 account_value 只自动推一次（除非凭证更新为新的 account_value）
+        if (accountValue == lastAutoPushedAccountValue) return
+
+        autoPushInFlight = true
+        lastAutoPushedAccountValue = accountValue
+        AppLogger.i(TAG, "自动推送触发（account_value=$accountValue）")
+        doPush(token, accountValue, hashKey, version, isAuto = true)
     }
 
     private fun onStatusEvent(running: Boolean) {
@@ -393,6 +461,58 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- UI 行为 ----------------
 
+    /** 推送凭证到服务器（后台线程发请求，结果回主线程 Toast） */
+    private fun onPushClick() {
+        val token = etToken.text.toString().trim()
+        val accountValue = etAccountValue.text.toString().trim()
+        val hashKey = etHashKey.text.toString().trim()
+        val version = tvVersion.text.toString().trim()
+        if (token.isEmpty() || accountValue.isEmpty() || hashKey.isEmpty()) {
+            Toast.makeText(this, R.string.push_no_credential, Toast.LENGTH_SHORT).show()
+            return
+        }
+        doPush(token, accountValue, hashKey, version, isAuto = false)
+    }
+
+    /** 实际执行推送（手动/自动共用） */
+    private fun doPush(token: String, accountValue: String, hashKey: String, version: String, isAuto: Boolean) {
+        var server = etServer.text.toString().trim()
+        // 3010 是明文 HTTP 端口，用户若误填 https:// 会自动纠正，避免连不上
+        if (server.startsWith("https://")) {
+            server = "http://" + server.removePrefix("https://")
+        }
+        val appToken = etAppToken.text.toString().trim()
+
+        // 持久化填写内容，下次打开自动回填
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_SERVER, server)
+            .putString(KEY_APP_TOKEN, appToken)
+            .apply()
+
+        btnPush.isEnabled = false
+        AppLogger.i(TAG, (if (isAuto) "自动" else "手动") + "推送凭证到服务器: $server")
+        Thread({
+            val result = ServerPusher.push(server, appToken, token, accountValue, hashKey, version)
+            runOnUiThread {
+                try {
+                    btnPush.isEnabled = true
+                    autoPushInFlight = false
+                    if (result.ok) {
+                        AppLogger.i(TAG, "推送成功: ${result.message}")
+                        Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
+                    } else {
+                        AppLogger.w(TAG, "推送失败: ${result.message}")
+                        Toast.makeText(this, result.message, Toast.LENGTH_LONG).show()
+                        // 自动推送失败时重置去重标记，允许凭证更新后重试
+                        if (isAuto) lastAutoPushedAccountValue = ""
+                    }
+                } catch (t: Throwable) {
+                    // Activity 已销毁时 Toast 会抛异常，忽略
+                }
+            }
+        }, "server-push").start()
+    }
+
     private fun copyOneField(name: String, value: String) {
         if (value.isEmpty()) {
             Toast.makeText(this, "暂未捕获到 $name", Toast.LENGTH_SHORT).show()
@@ -498,6 +618,7 @@ class MainActivity : AppCompatActivity() {
         AppLogger.setOnLogUpdated(null)
         runCatching { unregisterReceiver(eventReceiver) }
         CodeBus.setOnFieldsListener { _, _, _ -> }
+        CodeBus.setOnVersionListener { }
         CodeBus.setOnStatusListener {}
         CodeBus.setOnErrorListener {}
         super.onDestroy()

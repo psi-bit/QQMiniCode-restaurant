@@ -4,6 +4,7 @@ package com.example.qqminicodecapture.proxy
 
 import com.example.qqminicodecapture.crypto.CertBuilder
 import com.example.qqminicodecapture.util.AppLogger
+import com.example.qqminicodecapture.util.ClientVersion
 import com.example.qqminicodecapture.util.CodeBus
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -119,11 +120,21 @@ class MitmTunnel(
                 upstreamEndpoint.writeApp(firstRequest)
             }
 
-            // ---- 6. 双向透传（本版不解析好友 GID）----
-            val t1 = Thread({ pump(clientEndpoint, upstreamEndpoint) }, "mitm-c2u").apply {
+            // ---- 6. 双向透传 ----
+            // 版本号在 WebSocket 升级后的上行 protobuf 帧里（CSLogin.req 的 body field 7），
+            // 不在 HTTP 握手明文里。c2u 方向挂上行 WS 帧嗅探器，解掩码后扫四段版本号。
+            val versionSniffer = WsUpstreamVersionSniffer("VersionSniffer").apply {
+                onVersion = { ver -> CodeBus.broadcastVersion(ver) }
+            }
+            // 首个请求（GET ... Upgrade: websocket 握手）已被 readRequestHead 单独读走，
+            // 必须一并喂给嗅探器，否则嗅探器看不到 HTTP 头、无法识别 WS 升级。
+            if (firstRequest != null && firstRequest.isNotEmpty()) {
+                versionSniffer.feed(firstRequest)
+            }
+            val t1 = Thread({ pump(clientEndpoint, upstreamEndpoint, versionSniffer) }, "mitm-c2u").apply {
                 isDaemon = true
             }
-            val t2 = Thread({ pump(upstreamEndpoint, clientEndpoint) }, "mitm-u2c").apply {
+            val t2 = Thread({ pump(upstreamEndpoint, clientEndpoint, null) }, "mitm-u2c").apply {
                 isDaemon = true
             }
             t1.start()
@@ -165,10 +176,15 @@ class MitmTunnel(
         val token = findParam(text, "token") ?: ""
         val accountValue = findParam(text, "account_value") ?: ""
         val hashKey = findParam(text, "hash_key") ?: ""
+        // 版本号：优先 ver= 参数，兜底从 Referer 头等位置扫四段版本号
+        val version = ClientVersion.extract(text) ?: ClientVersion.extractByPattern(text)
 
         if (token.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 token: $token")
         if (accountValue.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 account_value: $accountValue")
         if (hashKey.isNotEmpty()) AppLogger.i(TAG, ">>> 捕获 hash_key: $hashKey")
+        if (version != null) AppLogger.i(TAG, ">>> 捕获 version: $version")
+
+        if (version != null) CodeBus.broadcastVersion(version)
 
         if (token.isEmpty() && accountValue.isEmpty() && hashKey.isEmpty()) {
             AppLogger.w(TAG, "首个请求里没找到 token/account_value/hash_key；看上面的“首个请求行”确认参数名")
@@ -186,11 +202,12 @@ class MitmTunnel(
         return null
     }
 
-    /** 单向泵：解密一端 → 加密发往另一端 */
-    private fun pump(from: TlsEndpoint, to: TlsEndpoint) {
+    /** 单向泵：解密一端 → 加密发往另一端；sniffer 非空时把明文喂给嗅探器（c2u） */
+    private fun pump(from: TlsEndpoint, to: TlsEndpoint, sniffer: WsUpstreamVersionSniffer?) {
         try {
             while (true) {
                 val chunk = from.readApp() ?: break
+                if (sniffer != null) sniffer.feed(chunk)
                 to.writeApp(chunk)
             }
         } catch (_: Throwable) {

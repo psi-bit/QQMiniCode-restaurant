@@ -293,8 +293,18 @@ class LocalProxyServer(
         private val buf = java.io.ByteArrayOutputStream()
         private var logged = false
         private var reported = false
+        // 版本号在 WebSocket 升级后的上行 protobuf 帧里（带掩码），复用专用嗅探器解析
+        private val versionSniffer = WsUpstreamVersionSniffer("RawVersion").apply {
+            onVersion = { ver ->
+                AppLogger.i("Proxy", ">>> 原始流 WS 帧捕获 version=$ver")
+                CodeBus.broadcastVersion(ver)
+            }
+        }
 
         fun feed(data: ByteArray) {
+            // 版本号嗅探必须始终执行（WS 帧在 token 命中之后才陆续到达），
+            // 不能受下方 reported 早退影响；versionSniffer 内部有 reported 去重。
+            try { versionSniffer.feed(data) } catch (_: Throwable) {}
             if (reported) return
             try {
                 buf.write(data)
